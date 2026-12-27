@@ -177,37 +177,61 @@ impl EncoderSession {
     }
 }
 
-/// Fixed-rate pacing: always emit `fps` frames per second, repeating the latest frame.
+/// Schedule of the fixed-rate loop. `tick` is the slot of the current frame.
+struct Pacer {
+    interval: Duration,
+    next: Instant,
+    tick: i64,
+}
+
+impl Pacer {
+    fn new(fps: u32, now: Instant) -> Pacer {
+        Pacer { interval: Duration::from_secs_f64(1.0 / fps as f64), next: now, tick: 0 }
+    }
+
+    /// Move on to the next frame and return how long to wait for it.
+    fn advance(&mut self, now: Instant) -> Duration {
+        self.next += self.interval;
+        self.tick += 1;
+        let behind = now.saturating_duration_since(self.next);
+        if behind > self.interval * 4 {
+            // Fell behind: don't burst, but skip the missed slots in the timestamps as well.
+            // Otherwise the video clock would lag behind the audio from here on.
+            let missed = (behind.as_nanos() / self.interval.as_nanos()) as i64;
+            self.next += Duration::from_nanos(self.interval.as_nanos() as u64 * missed as u64);
+            self.tick += missed;
+        }
+        self.next.saturating_duration_since(now)
+    }
+}
+
 /// Fixed-rate pacing: always emit `fps` frames per second, repeating the latest frame. When the
 /// source is closed or being swapped, the last frame is repeated until new frames arrive.
-fn pace(fps: u32, stop: &AtomicBool, src: &Source, mut f: impl FnMut(&Arc<Frame>) -> bool) {
-    let interval = Duration::from_secs_f64(1.0 / fps as f64);
-    let mut next = Instant::now();
+/// The callback gets the frame and its timestamp in units of 1/fps.
+fn pace(fps: u32, stop: &AtomicBool, src: &Source, mut f: impl FnMut(&Arc<Frame>, i64) -> bool) {
+    let mut pacer = Pacer::new(fps, Instant::now());
     let mut last: Option<Arc<Frame>> = None;
     while !stop.load(Ordering::SeqCst) {
         if let Some(fr) = src.get().latest() {
             last = Some(fr);
         }
         if let Some(frame) = &last {
-            if !f(frame) {
+            if !f(frame, pacer.tick) {
                 break;
             }
         }
-        next += interval;
-        let now = Instant::now();
-        if next > now {
-            std::thread::sleep(next - now);
-        } else if now - next > interval * 4 {
-            next = now; // fell behind – don't burst
+        let wait = pacer.advance(Instant::now());
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
         }
     }
 }
 
 fn gpu_loop(mut enc: crate::gpu::GpuEncoder, src: Arc<Source>, fps: u32, stop: Arc<AtomicBool>) {
     let mut errors = 0;
-    pace(fps, &stop, &src, |frame| {
+    pace(fps, &stop, &src, |frame, pts| {
         let FrameData::Gpu(hw) = &frame.data else { return true };
-        let r = enc.encode(hw);
+        let r = enc.encode(hw, pts);
         match r {
             Ok(()) => {
                 errors = 0;
@@ -234,7 +258,7 @@ fn writer_loop(
     let mut scratch: Vec<u8> = Vec::new();
     let mut composed: Vec<u8> = Vec::new();
     let mut last_nv12: Vec<u8> = Vec::new();
-    pace(fps, &stop, &src, |frame| {
+    pace(fps, &stop, &src, |frame, _| {
         let buf: &[u8] = match &frame.data {
             FrameData::Cpu(data) => {
                 let base: &[u8] = if frame.width == input.width && frame.height == input.height {
@@ -684,6 +708,33 @@ impl TsScan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audio follows the real clock, so video timestamps must too, also after a hitch.
+    #[test]
+    fn pacer_timestamps_follow_the_clock_after_hitches() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut p = Pacer::new(60, now);
+        for i in 0..6000 {
+            // Encoding takes 2 ms, but every 1000th frame hangs for 300 ms.
+            now += Duration::from_millis(if i % 1000 == 500 { 300 } else { 2 });
+            let before = p.tick;
+            now += p.advance(now);
+            assert!(p.tick > before, "timestamps must increase");
+        }
+        let real = (now - start).as_secs_f64();
+        let video = p.tick as f64 / 60.0;
+        assert!((real - video).abs() < 0.02, "video clock {video:.3} s, real clock {real:.3} s");
+    }
+
+    #[test]
+    fn pacer_does_not_burst_after_a_hitch() {
+        let mut now = Instant::now();
+        let mut p = Pacer::new(60, now);
+        now += Duration::from_secs(2);
+        now += p.advance(now);
+        assert!(!p.advance(now).is_zero(), "the frame after a hitch must be paced again");
+    }
 
     /// Segments of 2 s: 0 = [100, 102), 1 = [102, 104), 2 = [104, 106), 3 (running) from 106.
     const CLOSES: [f64; 3] = [102.0, 104.0, 106.0];

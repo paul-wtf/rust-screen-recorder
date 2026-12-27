@@ -475,7 +475,6 @@ pub struct GpuEncoder {
     oc: *mut AVFormatContext,
     stream: *mut AVStream,
     pkt: *mut AVPacket,
-    pts: i64,
     sink: Box<Box<dyn Write + Send>>,
     header_written: bool,
 }
@@ -600,7 +599,6 @@ impl GpuEncoder {
             oc: ptr::null_mut(),
             stream: ptr::null_mut(),
             pkt: unsafe { av_packet_alloc() },
-            pts: 0,
             sink: Box::new(sink),
             header_written: false,
         }
@@ -690,8 +688,9 @@ impl GpuEncoder {
         }
     }
 
-    /// Encode one (possibly repeated) captured frame.
-    pub fn encode(&mut self, frame: &HwFrame) -> Result<()> {
+    /// Encode one (possibly repeated) captured frame. `pts` is in units of 1/fps and must increase;
+    /// gaps are fine and mean that frames were skipped.
+    pub fn encode(&mut self, frame: &HwFrame, pts: i64) -> Result<()> {
         unsafe {
             let (w, h) = (frame.width(), frame.height());
             let in_frames = (*frame.as_ptr()).hw_frames_ctx;
@@ -795,8 +794,6 @@ impl GpuEncoder {
                 self.graph_key = key;
                 log::debug!("GPU encoder input {w}x{h} → {ow}x{oh}, {} overlay(s)", geoms.len());
             }
-            let pts = self.pts;
-            self.pts += 1;
             // Inputs: 0 = capture, (1 = black background), then the overlays.
             let mut idx = 1;
             if let Some(bg) = &self.bg {
